@@ -75,6 +75,13 @@ public final class TradeCashItem {
         return id != null && cashStore != null && cashStore.markRedeemed(id);
     }
 
+    public static void unmarkRedeemed(ItemStack item) {
+        String id = getId(item);
+        if (id != null && cashStore != null) {
+            cashStore.unmarkRedeemed(id);
+        }
+    }
+
     private static String getId(ItemStack item) {
         if (!isCash(item)) {
             return null;

@@ -24,8 +24,20 @@ public final class TradeSafetyGUI {
         plugin = pluginInstance;
     }
 
+    /** Marker holder so the screen is recognised by holder, not by title text. */
+    public static final class Holder implements org.bukkit.inventory.InventoryHolder {
+        private Inventory inventory;
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
     public static void open(TradeSession session) {
-        Inventory inventory = Bukkit.createInventory(null, 54, title());
+        Holder holder = new Holder();
+        Inventory inventory = Bukkit.createInventory(holder, 54, title());
+        holder.inventory = inventory;
         update(inventory, session);
         session.getA().openInventory(inventory);
         session.getB().openInventory(inventory);
@@ -33,22 +45,39 @@ public final class TradeSafetyGUI {
 
     public static void update(Inventory inventory, TradeSession session) {
         inventory.clear();
-        ItemStack filler = named(Material.GRAY_STAINED_GLASS_PANE, " ");
-        for (int slot : new int[]{0,1,2,3,4,5,6,7,8,9,17,18,26,27,35,36,44,45,46,47,48,49,50,51,52,53}) {
+        ItemStack filler = named(Material.BLACK_STAINED_GLASS_PANE, " ");
+        for (int slot = 0; slot < 54; slot++) {
             inventory.setItem(slot, filler);
+        }
+        ItemStack divider = named(Material.LIGHT_BLUE_STAINED_GLASS_PANE, " ");
+        for (int slot : new int[]{13, 31, 40}) {
+            inventory.setItem(slot, divider);
+        }
+        for (int slot : new int[]{10,11,12,19,20,21,28,29,30,37,38,39,14,15,16,23,24,25,32,33,34,41,42,43}) {
+            inventory.setItem(slot, null);
         }
 
         fillOffer(inventory, new int[]{10,11,12,19,20,21,28,29,30,37,38,39}, session.getOfferA());
         fillOffer(inventory, new int[]{14,15,16,23,24,25,32,33,34,41,42,43}, session.getOfferB());
 
-        inventory.setItem(13, playerHead(session.getA(), subtitle("gui.safety-hold-offer", "Held for safety")));
-        inventory.setItem(22, info(Material.CLOCK, subtitle("gui.safety-countdown", "Releasing in {seconds}s").replace("{seconds}", String.valueOf(session.getSafetySecondsRemaining()))));
-        inventory.setItem(31, info(Material.EMERALD, text("gui.safety-shield-title", "Safe release")));
-        inventory.setItem(40, playerHead(session.getB(), subtitle("gui.safety-hold-offer", "Held for safety")));
+        inventory.setItem(0, playerHead(session.getA(), subtitle("gui.safety-hold-offer", "Held for safety")));
+        inventory.setItem(8, playerHead(session.getB(), subtitle("gui.safety-hold-offer", "Held for safety")));
+        inventory.setItem(1, moneyItem(session.getA(), session.getMoneyA()));
+        inventory.setItem(7, moneyItem(session.getB(), session.getMoneyB()));
+        inventory.setItem(4, info(Material.CLOCK, subtitle("gui.safety-countdown", "Releasing in {seconds}s").replace("{seconds}", String.valueOf(session.getSafetySecondsRemaining()))));
+        inventory.setItem(22, info(Material.EMERALD, text("gui.safety-shield-title", "Safe release")));
     }
 
     public static boolean isSafetyInventory(InventoryView view) {
-        return title().equals(view.getTitle());
+        return view != null && view.getTopInventory().getHolder() instanceof Holder;
+    }
+
+    private static ItemStack moneyItem(Player player, double amount) {
+        String name = text("gui.money-player-title", "{player}'s money").replace("{player}", player.getName());
+        if (amount > 0D) {
+            return named(Material.GOLD_INGOT, plugin == null ? name : plugin.colorize("&6" + name), plugin == null ? MoneyFormat.format(amount) : plugin.colorize("&e" + MoneyFormat.format(amount)));
+        }
+        return named(Material.GRAY_DYE, plugin == null ? name : plugin.colorize("&7" + name), plugin == null ? "" : plugin.colorize("&8" + text("gui.money-none", "No money offered")));
     }
 
     private static void fillOffer(Inventory inventory, int[] slots, List<ItemStack> items) {
@@ -73,11 +102,14 @@ public final class TradeSafetyGUI {
         return named(material, text);
     }
 
-    private static ItemStack named(Material material, String title) {
+    private static ItemStack named(Material material, String title, String... lore) {
         ItemStack item = new ItemStack(material);
         ItemMeta meta = item.getItemMeta();
         if (meta != null) {
             meta.setDisplayName(title);
+            if (lore.length > 0 && !lore[0].isEmpty()) {
+                meta.setLore(List.of(lore));
+            }
             meta.addItemFlags(ItemFlag.HIDE_ATTRIBUTES);
             item.setItemMeta(meta);
         }

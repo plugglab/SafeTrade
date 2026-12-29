@@ -51,10 +51,6 @@ public class AdminTradeGUI {
             inventory.setItem(slot, createTradeItem(record));
         }
 
-        inventory.setItem(PREVIOUS_PAGE_SLOT, createNavItem(Material.ARROW, text("admin-gui.previous-page", "Previous Page")));
-        inventory.setItem(INFO_SLOT, createInfoItem(currentPage + 1, maxPage));
-        inventory.setItem(NEXT_PAGE_SLOT, createNavItem(Material.ARROW, text("admin-gui.next-page", "Next Page")));
-
         fillBottomRow(inventory);
         inventory.setItem(PREVIOUS_PAGE_SLOT, createNavItem(Material.ARROW, text("admin-gui.previous-page", "Previous Page")));
         inventory.setItem(INFO_SLOT, createInfoItem(currentPage + 1, maxPage));

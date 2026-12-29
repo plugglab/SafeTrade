@@ -1,7 +1,7 @@
 name: SafeTrade
 version: ${project.version}
 main: com.safetrade.SafeTradePlugin
-api-version: "1.21"
+api-version: "26.1"
 folia-supported: false
 load: POSTWORLD
 author: PluggLab Studio
@@ -30,7 +30,11 @@ commands:
   tradeadmin:
     description: Open the SafeTrade admin history and rollback panel
     usage: /tradeadmin [rollback <id>]
-    aliases: [stadmin, admintrade, tradehistory]
+    aliases: [stadmin, admintrade]
+  tradehistory:
+    description: View your own trade history
+    usage: /tradehistory [page]
+    aliases: [mytrades, myhistory, historiahandlu]
   tradehold:
     description: Show what is currently on safety hold
     usage: /tradehold
@@ -39,6 +43,18 @@ commands:
     description: Create a cash paper that can be redeemed for money | Tworzy gotówkę handlową, którą można wymienić na pieniądze
     usage: /tradecash <amount>
     aliases: [cashtrade, cashpaper, gotowka, gotówka]
+  tradepay:
+    description: Send money directly to another player
+    usage: /tradepay <player> <amount>
+    aliases: [tpay, paytrade, zaplac]
+  tradetoggle:
+    description: Turn incoming trade requests on or off
+    usage: /tradetoggle
+    aliases: [tradeoff, tradeon, toggletrade]
+  safetrade:
+    description: SafeTrade info and admin reload
+    usage: /safetrade [reload]
+    aliases: [st]
 
 permissions:
   safetrade.use:

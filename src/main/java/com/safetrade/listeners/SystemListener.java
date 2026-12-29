@@ -6,6 +6,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.server.ServiceRegisterEvent;
+import org.bukkit.event.server.ServiceUnregisterEvent;
 
 public class SystemListener implements Listener {
 
@@ -13,6 +15,24 @@ public class SystemListener implements Listener {
 
     public SystemListener(SafeTradePlugin plugin) {
         this.plugin = plugin;
+    }
+
+    @EventHandler
+    public void onServiceRegister(ServiceRegisterEvent event) {
+        if (isEconomyService(event.getProvider().getService())) {
+            plugin.refreshEconomy();
+        }
+    }
+
+    @EventHandler
+    public void onServiceUnregister(ServiceUnregisterEvent event) {
+        if (isEconomyService(event.getProvider().getService())) {
+            plugin.refreshEconomy();
+        }
+    }
+
+    private boolean isEconomyService(Class<?> service) {
+        return service != null && "net.milkbowl.vault.economy.Economy".equals(service.getName());
     }
 
     @EventHandler

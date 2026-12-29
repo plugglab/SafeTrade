@@ -4,12 +4,19 @@ import com.safetrade.SafeTradePlugin;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.block.ShulkerBox;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.Sound;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.BundleMeta;
+import org.bukkit.inventory.meta.ItemMeta;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -35,12 +43,18 @@ public class TradeManager {
     private final SafeTradePlugin plugin;
     private final TradeHistoryStore historyStore;
     private final TradeHoldStore holdStore;
+    private final TradeToggleStore toggleStore;
     private final HttpClient httpClient = HttpClient.newHttpClient();
 
     public TradeManager(SafeTradePlugin plugin) {
         this.plugin = plugin;
         this.historyStore = new TradeHistoryStore(plugin);
         this.holdStore = new TradeHoldStore(plugin);
+        this.toggleStore = new TradeToggleStore(plugin);
+    }
+
+    public TradeToggleStore getToggleStore() {
+        return toggleStore;
     }
 
     public SafeTradePlugin getPlugin() {
@@ -55,12 +69,69 @@ public class TradeManager {
         return holdStore;
     }
 
+    /**
+     * Resolves the money cap for a player: the highest limit granted by any
+     * "settings.money-limits-by-permission" node they hold, falling back to
+     * the global "settings.max-money-per-player". A matched permission value
+     * of 0 or less means unlimited for that player. Server owners who don't
+     * configure any permission-based limits get identical behavior to before.
+     */
+    public double getMoneyLimit(Player player) {
+        double globalLimit = Math.max(0D, plugin.getConfig().getDouble("settings.max-money-per-player", 0D));
+        ConfigurationSection section = plugin.getConfig().getConfigurationSection("settings.money-limits-by-permission");
+        if (section == null) {
+            return globalLimit;
+        }
+
+        Double best = null;
+        for (String node : section.getKeys(false)) {
+            if (!player.hasPermission(node)) {
+                continue;
+            }
+            double nodeLimit = section.getDouble(node, 0D);
+            if (best == null) {
+                best = nodeLimit;
+            } else if (best > 0D && (nodeLimit <= 0D || nodeLimit > best)) {
+                best = nodeLimit;
+            }
+        }
+        return best != null ? Math.max(0D, best) : globalLimit;
+    }
+
+    /**
+     * Resolves the offer-slot cap for a player from "settings.offer-slots-by-permission",
+     * falling back to the global "settings.max-offer-slots". Always clamped to the
+     * physical number of slots the trade GUI actually has (16), since permission tiers
+     * can only be used to restrict lower ranks below the default, not exceed the grid.
+     */
+    public int getOfferSlotLimit(Player player) {
+        int limit = TradeGUI.getOfferSlotLimit();
+        ConfigurationSection section = plugin.getConfig().getConfigurationSection("settings.offer-slots-by-permission");
+        if (section != null) {
+            for (String node : section.getKeys(false)) {
+                if (!player.hasPermission(node)) {
+                    continue;
+                }
+                int nodeLimit = section.getInt(node, limit);
+                if (nodeLimit > limit) {
+                    limit = nodeLimit;
+                }
+            }
+        }
+        return Math.max(1, Math.min(limit, TradeGUI.getMaxPhysicalOfferSlots()));
+    }
+
     public boolean sendTradeRequest(Player requester, Player target) {
         cleanupExpiredRequest(target);
         cleanupExpiredRequest(requester);
 
         if (requester.equals(target)) {
             requester.sendMessage(plugin.getPrefixedText("messages.cannot-trade-self", "&cYou cannot trade with yourself."));
+            return false;
+        }
+        if (!toggleStore.acceptsRequests(target.getUniqueId())) {
+            requester.sendMessage(plugin.formatPrefixed("messages.trade-requests-off-target", "&c{player} is not accepting trade requests right now.", target.getName()));
+            plugin.playSound(requester, Sound.ENTITY_VILLAGER_NO);
             return false;
         }
         if (getSession(requester) != null || getSession(target) != null) {
@@ -81,6 +152,8 @@ public class TradeManager {
             createSession(requester, target);
             requester.sendMessage(plugin.formatPrefixed("messages.trade-request-accepted", "&a{player} accepted your trade request.", target.getName()));
             target.sendMessage(plugin.formatPrefixed("messages.trade-started", "&aTrade started with &b{player}&a.", requester.getName()));
+            plugin.playSound(requester, Sound.ENTITY_PLAYER_LEVELUP);
+            plugin.playSound(target, Sound.ENTITY_PLAYER_LEVELUP);
             return true;
         }
 
@@ -103,6 +176,7 @@ public class TradeManager {
         pendingRequests.put(target.getUniqueId(), new PendingRequest(requester.getUniqueId(), System.currentTimeMillis()));
         requestCooldowns.put(requester.getUniqueId(), System.currentTimeMillis());
         requester.sendMessage(plugin.formatPrefixed("messages.trade-request-sent", "&aTrade request sent to &b{player}&a.", target.getName()));
+        plugin.playSound(requester, Sound.UI_BUTTON_CLICK);
         return true;
     }
 
@@ -114,6 +188,11 @@ public class TradeManager {
             target.sendMessage(plugin.getPrefixedText("messages.request-not-found", "&cYou do not have a trade request from that player."));
             return false;
         }
+        if (getSession(requester) != null || getSession(target) != null) {
+            pendingRequests.remove(target.getUniqueId());
+            target.sendMessage(plugin.getPrefixedText("messages.player-already-trading", "&cOne of the players is already in a trade."));
+            return false;
+        }
         if (!validateTradeAccess(requester, target, target, false)) {
             pendingRequests.remove(target.getUniqueId());
             return false;
@@ -123,6 +202,8 @@ public class TradeManager {
         createSession(requester, target);
         requester.sendMessage(plugin.formatPrefixed("messages.trade-request-accepted", "&a{player} accepted your trade request.", target.getName()));
         target.sendMessage(plugin.formatPrefixed("messages.trade-started", "&aTrade started with &b{player}&a.", requester.getName()));
+        plugin.playSound(requester, Sound.ENTITY_PLAYER_LEVELUP);
+        plugin.playSound(target, Sound.ENTITY_PLAYER_LEVELUP);
         return true;
     }
 
@@ -138,6 +219,7 @@ public class TradeManager {
         pendingRequests.remove(target.getUniqueId());
         requester.sendMessage(plugin.formatPrefixed("messages.trade-request-denied-by-target", "&c{player} denied your trade request.", target.getName()));
         target.sendMessage(plugin.getPrefixedText("messages.trade-request-denied", "&eTrade request denied."));
+        plugin.playSound(requester, Sound.ENTITY_VILLAGER_NO);
         return true;
     }
 
@@ -158,6 +240,25 @@ public class TradeManager {
         TradeGUI.open(session);
     }
 
+    /**
+     * Reopens the shared trade GUI (e.g. returning from the money GUI). TradeGUI.open
+     * creates a brand new Inventory and pushes it to both players, which forces a
+     * close+reopen for whichever of them is currently viewing the old shared object.
+     * That forced close must not be read as the player abandoning the trade, so this
+     * arms per-player suppression only for whoever is actually mid-view of the trade
+     * GUI right now - never blindly for both, or a later genuine close (a real Esc)
+     * could get swallowed too.
+     */
+    public void reopenTradeGui(TradeSession session) {
+        if (session.getA().isOnline() && TradeGUI.isTradeInventory(session.getA().getOpenInventory())) {
+            session.suppressNextTradeClose(session.getA());
+        }
+        if (session.getB().isOnline() && TradeGUI.isTradeInventory(session.getB().getOpenInventory())) {
+            session.suppressNextTradeClose(session.getB());
+        }
+        TradeGUI.open(session);
+    }
+
     public void accept(Player p) {
         TradeSession s = sessions.get(p.getUniqueId());
         if (s == null) {
@@ -165,6 +266,7 @@ public class TradeManager {
         }
 
         s.accept(p);
+        plugin.playSound(p, Sound.UI_BUTTON_CLICK);
         if (s.bothAccepted()) {
             startCompletionCountdown(s);
         }
@@ -204,6 +306,8 @@ public class TradeManager {
 
         s.getA().sendMessage(plugin.getPrefixedText("messages.trade-cancelled", "&eTrade cancelled."));
         s.getB().sendMessage(plugin.getPrefixedText("messages.trade-cancelled", "&eTrade cancelled."));
+        plugin.playSound(s.getA(), Sound.ENTITY_VILLAGER_NO);
+        plugin.playSound(s.getB(), Sound.ENTITY_VILLAGER_NO);
         s.getA().closeInventory();
         s.getB().closeInventory();
     }
@@ -265,6 +369,7 @@ public class TradeManager {
         }
 
         historyStore.markRolledBack(tradeId);
+        holdRecord = holdStore.markRolledBack(tradeId);
         if (playerA != null) {
             releaseRollbackHoldToPlayer(holdRecord, playerA);
         }
@@ -302,20 +407,97 @@ public class TradeManager {
             return false;
         }
 
+        String reason = findBlockedReason(item, 0);
+        if (reason == null) {
+            return true;
+        }
+
+        player.sendMessage(plugin.formatValuePrefixed(
+                "messages.trade-blocked-item",
+                "&cThat item cannot be traded: &b{value}",
+                reason
+        ));
+        plugin.playSound(player, Sound.ENTITY_VILLAGER_NO);
+        return false;
+    }
+
+    /**
+     * Returns why an item may not be traded, or null when it is fine. Shulker boxes and
+     * bundles are opened up, so blocked items can't be smuggled through inside them.
+     */
+    private String findBlockedReason(ItemStack item, int depth) {
+        if (item == null || item.getType().isAir()) {
+            return null;
+        }
+
         Material material = item.getType();
         for (String blocked : plugin.getConfig().getStringList("settings.blocked-materials")) {
             Material blockedMaterial = Material.matchMaterial(blocked);
             if (blockedMaterial != null && blockedMaterial == material) {
-                player.sendMessage(plugin.formatValuePrefixed(
-                        "messages.trade-blocked-item",
-                        "&cThat item cannot be traded: &b{value}",
-                        material.name()
-                ));
-                return false;
+                return depth == 0 ? material.name() : material.name() + " (inside a container)";
             }
         }
 
-        return true;
+        if (!item.hasItemMeta()) {
+            return null;
+        }
+        ItemMeta meta = item.getItemMeta();
+
+        String nameMatch = matchKeyword(meta.hasDisplayName() ? meta.getDisplayName() : null,
+                plugin.getConfig().getStringList("settings.blocked-name-keywords"));
+        if (nameMatch != null) {
+            return depth == 0 ? nameMatch : nameMatch + " (inside a container)";
+        }
+
+        List<String> loreKeywords = plugin.getConfig().getStringList("settings.blocked-lore-keywords");
+        if (!loreKeywords.isEmpty() && meta.hasLore() && meta.getLore() != null) {
+            for (String line : meta.getLore()) {
+                String loreMatch = matchKeyword(line, loreKeywords);
+                if (loreMatch != null) {
+                    return depth == 0 ? loreMatch : loreMatch + " (inside a container)";
+                }
+            }
+        }
+
+        if (depth >= 3 || !plugin.getConfig().getBoolean("settings.check-container-contents", true)) {
+            return null;
+        }
+
+        if (meta instanceof BlockStateMeta stateMeta && stateMeta.hasBlockState()
+                && stateMeta.getBlockState() instanceof ShulkerBox shulker) {
+            for (ItemStack inside : shulker.getInventory().getContents()) {
+                String insideReason = findBlockedReason(inside, depth + 1);
+                if (insideReason != null) {
+                    return insideReason.endsWith("(inside a container)") ? insideReason : insideReason + " (inside a container)";
+                }
+            }
+        }
+        if (meta instanceof BundleMeta bundleMeta) {
+            for (ItemStack inside : bundleMeta.getItems()) {
+                String insideReason = findBlockedReason(inside, depth + 1);
+                if (insideReason != null) {
+                    return insideReason.endsWith("(inside a container)") ? insideReason : insideReason + " (inside a container)";
+                }
+            }
+        }
+        return null;
+    }
+
+    private String matchKeyword(String text, List<String> keywords) {
+        if (text == null || text.isEmpty() || keywords.isEmpty()) {
+            return null;
+        }
+        String plain = ChatColor.stripColor(plugin.colorize(text)).toLowerCase(Locale.ROOT);
+        for (String keyword : keywords) {
+            if (keyword == null || keyword.isBlank()) {
+                continue;
+            }
+            String plainKeyword = ChatColor.stripColor(plugin.colorize(keyword)).toLowerCase(Locale.ROOT).trim();
+            if (!plainKeyword.isEmpty() && plain.contains(plainKeyword)) {
+                return "\"" + keyword + "\"";
+            }
+        }
+        return null;
     }
 
     private boolean isActive(TradeSession s) {
@@ -328,8 +510,9 @@ public class TradeManager {
 
     private void removeSession(TradeSession s) {
         cancelCompletionTask(s);
-        sessions.remove(s.getA().getUniqueId());
-        sessions.remove(s.getB().getUniqueId());
+        // remove only this session's entries - a player may already be in a newer trade
+        sessions.remove(s.getA().getUniqueId(), s);
+        sessions.remove(s.getB().getUniqueId(), s);
     }
 
     private void startCompletionCountdown(TradeSession s) {
@@ -372,15 +555,21 @@ public class TradeManager {
         }
 
         boolean success = TradeExecutor.execute(s);
+        if (success && plugin.getConfig().getInt("settings.safety-hold-seconds", 120) >= 0 && !escrowHoldMoney(s)) {
+            s.getA().sendMessage(plugin.getPrefixedText("messages.money-insufficient", "&cYou do not have enough money."));
+            s.getB().sendMessage(plugin.getPrefixedText("messages.money-insufficient", "&cYou do not have enough money."));
+            cancelSession(s);
+            return;
+        }
         if (!success) {
             s.getA().sendMessage(plugin.getPrefixedText("messages.trade-failed", "&cTrade failed."));
             s.getB().sendMessage(plugin.getPrefixedText("messages.trade-failed", "&cTrade failed."));
+            plugin.playSound(s.getA(), Sound.ENTITY_VILLAGER_NO);
+            plugin.playSound(s.getB(), Sound.ENTITY_VILLAGER_NO);
         } else {
             historyStore.addRecord(s);
             markTradeCooldown(s.getA(), s.getB());
             startSafetyHold(s);
-            s.getA().sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
-            s.getB().sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
             sendWebhook(s);
         }
         s.getA().closeInventory();
@@ -396,22 +585,111 @@ public class TradeManager {
         s.setCompletionTaskId(-1);
     }
 
+    /**
+     * Starts the post-trade safety hold. A configured value below 0 disables the hold
+     * entirely: items and money are delivered immediately instead (see deliverImmediately),
+     * with no rollback safety net. A value of 0 still goes through the normal hold/release
+     * machinery with an effectively instant release, so history and rollback bookkeeping
+     * stay consistent - it does not silently drop the trade the way it used to.
+     */
     private void startSafetyHold(TradeSession session) {
-        int seconds = Math.max(0, plugin.getConfig().getInt("settings.safety-hold-seconds", 120));
-        if (seconds <= 0) {
+        int configuredSeconds = plugin.getConfig().getInt("settings.safety-hold-seconds", 120);
+        if (configuredSeconds < 0) {
+            deliverImmediately(session);
             return;
         }
+        int seconds = configuredSeconds;
 
         session.setSafetyActive(true);
         session.setSafetyEndsAt(System.currentTimeMillis() + seconds * 1000L);
         holdStore.saveHold(session);
         holds.put(session.getA().getUniqueId(), session);
         holds.put(session.getB().getUniqueId(), session);
-        sessions.remove(session.getA().getUniqueId());
-        sessions.remove(session.getB().getUniqueId());
+        sessions.remove(session.getA().getUniqueId(), session);
+        sessions.remove(session.getB().getUniqueId(), session);
         TradeSafetyGUI.open(session);
+
+        session.getA().sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
+        session.getB().sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
+        plugin.playSound(session.getA(), Sound.ENTITY_PLAYER_LEVELUP);
+        plugin.playSound(session.getB(), Sound.ENTITY_PLAYER_LEVELUP);
+
+        String holdMessage = plugin.formatNumberPrefixed(
+                "messages.trade-safety-hold-started",
+                "&eYour trade items are on a safety hold and will release in {seconds}s.",
+                seconds);
+        session.getA().sendMessage(holdMessage);
+        session.getB().sendMessage(holdMessage);
+        plugin.playSound(session.getA(), Sound.BLOCK_CHEST_CLOSE);
+        plugin.playSound(session.getB(), Sound.BLOCK_CHEST_CLOSE);
+
         int task = Bukkit.getScheduler().runTaskLater(plugin, () -> releaseSafetyHold(session), seconds * 20L).getTaskId();
         session.setSafetyTaskId(task);
+    }
+
+    /**
+     * Delivers a completed trade immediately with no safety hold, used when
+     * "settings.safety-hold-seconds" is configured below 0. Both balances are
+     * pre-checked before anything moves, and any unexpected failure mid-way
+     * rolls back what was already taken and returns all items to their
+     * original owners rather than risking a lost or duplicated trade.
+     */
+    private void deliverImmediately(TradeSession session) {
+        Player a = session.getA();
+        Player b = session.getB();
+        double moneyA = session.getMoneyA();
+        double moneyB = session.getMoneyB();
+
+        sessions.remove(a.getUniqueId());
+        sessions.remove(b.getUniqueId());
+
+        if ((moneyA > 0D && getBalance(a) < moneyA) || (moneyB > 0D && getBalance(b) < moneyB)) {
+            abortImmediateDelivery(session);
+            return;
+        }
+
+        boolean withdrewA = moneyA <= 0D || withdrawMoney(a, moneyA);
+        boolean withdrewB = withdrewA && (moneyB <= 0D || withdrawMoney(b, moneyB));
+        if (!withdrewA || !withdrewB) {
+            if (withdrewA && moneyA > 0D) {
+                depositMoney(a, moneyA);
+            }
+            abortImmediateDelivery(session);
+            return;
+        }
+
+        boolean depositedA = moneyB <= 0D || depositMoney(a, moneyB);
+        boolean depositedB = depositedA && (moneyA <= 0D || depositMoney(b, moneyA));
+        if (!depositedA || !depositedB) {
+            if (depositedA && moneyB > 0D) {
+                withdrawMoney(a, moneyB);
+            }
+            if (moneyA > 0D) {
+                depositMoney(a, moneyA);
+            }
+            if (moneyB > 0D) {
+                depositMoney(b, moneyB);
+            }
+            abortImmediateDelivery(session);
+            return;
+        }
+
+        returnItems(a, session.getOfferB());
+        returnItems(b, session.getOfferA());
+
+        a.sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
+        b.sendMessage(plugin.getPrefixedText("messages.trade-complete", "&aTrade completed successfully."));
+        plugin.playSound(a, Sound.ENTITY_PLAYER_LEVELUP);
+        plugin.playSound(b, Sound.ENTITY_PLAYER_LEVELUP);
+    }
+
+    private void abortImmediateDelivery(TradeSession session) {
+        session.getA().sendMessage(plugin.getPrefixedText("messages.trade-failed", "&cTrade failed."));
+        session.getB().sendMessage(plugin.getPrefixedText("messages.trade-failed", "&cTrade failed."));
+        plugin.playSound(session.getA(), Sound.ENTITY_VILLAGER_NO);
+        plugin.playSound(session.getB(), Sound.ENTITY_VILLAGER_NO);
+        returnItems(session.getA(), session.getOfferA());
+        returnItems(session.getB(), session.getOfferB());
     }
 
     private void releaseSafetyHold(TradeSession session) {
@@ -445,8 +723,8 @@ public class TradeManager {
         if (!session.getHistoryId().isBlank()) {
             holdStore.removeHold(session.getHistoryId());
         }
-        holds.remove(session.getA().getUniqueId());
-        holds.remove(session.getB().getUniqueId());
+        holds.remove(session.getA().getUniqueId(), session);
+        holds.remove(session.getB().getUniqueId(), session);
         removeSession(session);
     }
 
@@ -456,7 +734,7 @@ public class TradeManager {
         long holdMillis = holdSeconds * 1000L;
         for (TradeHoldStore.TradeHoldRecord holdRecord : holdStore.getHoldsForPlayer(player.getUniqueId())) {
             TradeRecord record = historyStore.getRecord(holdRecord.tradeId());
-            if (record != null && record.rolledBack()) {
+            if (holdRecord.rolledBack() || (record != null && record.rolledBack())) {
                 TradeSession session = getHoldSession(player);
                 if (releaseRollbackHoldToPlayer(holdRecord, player)) {
                     cleanupHoldIfFullyReleased(holdRecord.tradeId(), session);
@@ -475,7 +753,8 @@ public class TradeManager {
     }
 
     private void releaseHoldToOnlinePlayer(TradeHoldStore.TradeHoldRecord holdRecord, Player player) {
-        if (player != null && player.isOnline()) {
+        // dead players get it after respawning (processDueHolds), otherwise it would drop on the death screen
+        if (player != null && player.isOnline() && !player.isDead()) {
             releaseHoldToPlayer(holdRecord, player);
         }
     }
@@ -485,61 +764,121 @@ public class TradeManager {
             if (holdRecord.playerAReleased()) {
                 return false;
             }
-            withdrawMoney(player, holdRecord.moneyA());
-            depositMoney(player, holdRecord.moneyB());
-            returnItems(player, holdStore.deserializeItems(holdRecord.offerB()));
-            holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
-            holds.remove(player.getUniqueId());
-            player.sendMessage(plugin.getPrefixedText("messages.trade-safety-released", "&aYour trade items have been released."));
-            player.closeInventory();
-            return true;
+            return settleRelease(holdRecord, player, holdRecord.moneyA(), holdRecord.moneyB(), holdRecord.offerB());
         }
         if (holdRecord.playerBId().equals(player.getUniqueId())) {
             if (holdRecord.playerBReleased()) {
                 return false;
             }
-            withdrawMoney(player, holdRecord.moneyB());
-            depositMoney(player, holdRecord.moneyA());
-            returnItems(player, holdStore.deserializeItems(holdRecord.offerA()));
-            holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
-            holds.remove(player.getUniqueId());
-            player.sendMessage(plugin.getPrefixedText("messages.trade-safety-released", "&aYour trade items have been released."));
-            player.closeInventory();
-            return true;
+            return settleRelease(holdRecord, player, holdRecord.moneyB(), holdRecord.moneyA(), holdRecord.offerA());
         }
         return false;
     }
 
-    private boolean releaseRollbackHoldToPlayer(TradeHoldStore.TradeHoldRecord holdRecord, Player player) {
-        if (holdRecord.playerAId().equals(player.getUniqueId())) {
-            if (holdRecord.playerAReleased()) {
+    /**
+     * Settles one player's side of a released trade: withdraws what they committed,
+     * deposits what they're owed, and hands over the incoming items - only once both
+     * money legs actually succeed. This prevents a player from spending their committed
+     * balance during the safety-hold window and still receiving the other side's payout
+     * for free.
+     */
+    private boolean settleRelease(TradeHoldStore.TradeHoldRecord holdRecord, Player player,
+                                   double owedByPlayer, double owedToPlayer, List<Map<String, Object>> incomingItems) {
+        boolean withdrew = false;
+        if (holdRecord.escrowed()) {
+            owedByPlayer = 0D; // already taken when the hold started
+        }
+        if (owedByPlayer > 0D) {
+            withdrew = withdrawMoney(player, owedByPlayer);
+            if (!withdrew) {
+                player.sendMessage(plugin.getPrefixedText("messages.trade-safety-release-failed",
+                        "&cYour trade release is on hold: you do not have enough money to cover your side. It will retry automatically."));
                 return false;
             }
-            returnItems(player, holdStore.deserializeItems(holdRecord.offerA()));
-            holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
-            holds.remove(player.getUniqueId());
-            player.closeInventory();
+        }
+        if (owedToPlayer > 0D) {
+            boolean deposited = depositMoney(player, owedToPlayer);
+            if (!deposited) {
+                if (withdrew) {
+                    depositMoney(player, owedByPlayer);
+                }
+                player.sendMessage(plugin.getPrefixedText("messages.trade-safety-release-failed",
+                        "&cYour trade release is on hold: you do not have enough money to cover your side. It will retry automatically."));
+                return false;
+            }
+        }
+
+        returnItems(player, holdStore.deserializeItems(incomingItems));
+        holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
+        removeHoldEntry(player, holdRecord.tradeId());
+        player.sendMessage(plugin.getPrefixedText("messages.trade-safety-released", "&aYour trade items have been released."));
+        plugin.playSound(player, Sound.ENTITY_EXPERIENCE_ORB_PICKUP);
+        closeSafetyView(player);
+        return true;
+    }
+
+    private boolean releaseRollbackHoldToPlayer(TradeHoldStore.TradeHoldRecord holdRecord, Player player) {
+        boolean isA = holdRecord.playerAId().equals(player.getUniqueId());
+        boolean isB = holdRecord.playerBId().equals(player.getUniqueId());
+        if (!isA && !isB) {
+            return false;
+        }
+        if (isA ? holdRecord.playerAReleased() : holdRecord.playerBReleased()) {
+            return false;
+        }
+        double ownMoney = isA ? holdRecord.moneyA() : holdRecord.moneyB();
+        if (holdRecord.escrowed() && ownMoney > 0D && !depositMoney(player, ownMoney)) {
+            player.sendMessage(plugin.getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
+            return false;
+        }
+        returnItems(player, holdStore.deserializeItems(isA ? holdRecord.offerA() : holdRecord.offerB()));
+        holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
+        removeHoldEntry(player, holdRecord.tradeId());
+        closeSafetyView(player);
+        return true;
+    }
+
+    /**
+     * Takes both players' offered money before the safety hold starts, so neither side can
+     * spend it during the hold and still be paid by the other. Returns false (and refunds)
+     * if either withdrawal fails.
+     */
+    private boolean escrowHoldMoney(TradeSession session) {
+        double moneyA = session.getMoneyA();
+        double moneyB = session.getMoneyB();
+        boolean withdrewA = moneyA <= 0D || withdrawMoney(session.getA(), moneyA);
+        boolean withdrewB = withdrewA && (moneyB <= 0D || withdrawMoney(session.getB(), moneyB));
+        if (withdrewA && withdrewB) {
             return true;
         }
-        if (holdRecord.playerBId().equals(player.getUniqueId())) {
-            if (holdRecord.playerBReleased()) {
-                return false;
-            }
-            returnItems(player, holdStore.deserializeItems(holdRecord.offerB()));
-            holdStore.markReleased(holdRecord.tradeId(), player.getUniqueId());
-            holds.remove(player.getUniqueId());
-            player.closeInventory();
-            return true;
+        if (withdrewA && moneyA > 0D) {
+            depositMoney(session.getA(), moneyA);
         }
         return false;
+    }
+
+    /** Releases holds that are due for every online player. Runs on a timer so holds left from a restart, or retries after a failed release, don't wait for a relog. */
+    public void processDueHolds() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player.isDead() || holdStore.getHoldsForPlayer(player.getUniqueId()).isEmpty()) {
+                continue;
+            }
+            releaseExpiredHolds(player);
+        }
     }
 
     private void cleanupHoldIfFullyReleased(String tradeId, TradeSession session) {
         TradeHoldStore.TradeHoldRecord latest = holdStore.getHold(tradeId);
         if (latest != null && latest.playerAReleased() && latest.playerBReleased()) {
             holdStore.removeHold(tradeId);
-            holds.remove(latest.playerAId());
-            holds.remove(latest.playerBId());
+            TradeSession heldA = holds.get(latest.playerAId());
+            if (heldA != null && tradeId.equals(heldA.getHistoryId())) {
+                holds.remove(latest.playerAId());
+            }
+            TradeSession heldB = holds.get(latest.playerBId());
+            if (heldB != null && tradeId.equals(heldB.getHistoryId())) {
+                holds.remove(latest.playerBId());
+            }
             if (session != null) {
                 cleanupReleasedSession(session);
             }
@@ -550,14 +889,24 @@ public class TradeManager {
         session.setSafetyActive(false);
         session.setSafetyTaskId(-1);
         session.setSafetyEndsAt(0L);
-        holds.remove(session.getA().getUniqueId());
-        holds.remove(session.getB().getUniqueId());
+        holds.remove(session.getA().getUniqueId(), session);
+        holds.remove(session.getB().getUniqueId(), session);
         removeSession(session);
-        if (session.getA().isOnline()) {
-            session.getA().closeInventory();
+        closeSafetyView(session.getA());
+        closeSafetyView(session.getB());
+    }
+
+    /** Closes the safety-hold screen only, never a trade or money screen the player opened since. */
+    private void closeSafetyView(Player player) {
+        if (player != null && player.isOnline() && TradeSafetyGUI.isSafetyInventory(player.getOpenInventory())) {
+            player.closeInventory();
         }
-        if (session.getB().isOnline()) {
-            session.getB().closeInventory();
+    }
+
+    private void removeHoldEntry(Player player, String tradeId) {
+        TradeSession held = holds.get(player.getUniqueId());
+        if (held != null && tradeId.equals(held.getHistoryId())) {
+            holds.remove(player.getUniqueId());
         }
     }
 
@@ -621,9 +970,6 @@ public class TradeManager {
     }
 
     private boolean validateTradeAccess(Player playerA, Player playerB, Player messageTarget, boolean activeTradeCheck) {
-        if (plugin.isSelfTestUser(playerA) || plugin.isSelfTestUser(playerB)) {
-            return true;
-        }
         if (!playerA.isOnline() || !playerB.isOnline()) {
             messageTarget.sendMessage(plugin.getPrefixedText("messages.player-offline", "&cThat player is offline."));
             return false;
@@ -673,7 +1019,7 @@ public class TradeManager {
             player.sendMessage(plugin.getPrefixedText("messages.vault-unavailable", "&cMoney trades are disabled."));
             return false;
         }
-        double max = Math.max(0D, plugin.getConfig().getDouble("settings.max-money-per-player", 0D));
+        double max = getMoneyLimit(player);
         if (max > 0D && amount > max) {
             player.sendMessage(plugin.formatValuePrefixed("messages.money-too-high", "&cThat amount exceeds the limit: {value}", String.valueOf(max)));
             return false;
@@ -692,23 +1038,42 @@ public class TradeManager {
             session.setMoneyB(amount);
         }
         onOfferChanged(session);
-        TradeGUI.update(player.getOpenInventory().getTopInventory(), session);
         return true;
     }
 
     public double getBalance(Player player) {
         Object economy = plugin.getEconomy();
-        if (economy == null) {
+        Class<?> economyClass = plugin.getEconomyClass();
+        if (economy == null || economyClass == null) {
             return 0D;
         }
         try {
-            Object result = economy.getClass().getMethod("getBalance", OfflinePlayer.class).invoke(economy, player);
+            Object result = economyClass.getMethod("getBalance", OfflinePlayer.class).invoke(economy, player);
             if (result instanceof Number number) {
                 return number.doubleValue();
             }
         } catch (ReflectiveOperationException ignored) {
         }
         return 0D;
+    }
+
+    /** Removes the player's money from the current trade and resets both accepts. */
+    public boolean clearMoney(Player player) {
+        TradeSession session = getSession(player);
+        if (session == null) {
+            return false;
+        }
+        double current = player.equals(session.getA()) ? session.getMoneyA() : session.getMoneyB();
+        if (current <= 0D) {
+            return false;
+        }
+        if (player.equals(session.getA())) {
+            session.setMoneyA(0D);
+        } else {
+            session.setMoneyB(0D);
+        }
+        onOfferChanged(session);
+        return true;
     }
 
     public boolean withdrawMoney(Player player, double amount) {
@@ -738,20 +1103,25 @@ public class TradeManager {
             sender.sendMessage(plugin.getPrefixedText("messages.money-invalid", "&cEnter a valid amount."));
             return false;
         }
+        double max = getMoneyLimit(sender);
+        if (max > 0D && amount > max) {
+            sender.sendMessage(plugin.formatValuePrefixed("messages.money-too-high", "&cThat amount exceeds the limit: {value}", String.valueOf(max)));
+            return false;
+        }
         if (getBalance(sender) < amount) {
             sender.sendMessage(plugin.getPrefixedText("messages.money-insufficient", "&cYou do not have enough money."));
             return false;
         }
 
-        boolean withdrawn = invokeEconomyBoolean("withdrawPlayer", new Class<?>[]{Player.class, double.class}, new Object[]{sender, amount});
+        boolean withdrawn = invokeEconomyBoolean("withdrawPlayer", new Class<?>[]{OfflinePlayer.class, double.class}, new Object[]{sender, amount});
         if (!withdrawn) {
             sender.sendMessage(plugin.getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
             return false;
         }
 
-        boolean deposited = invokeEconomyBoolean("depositPlayer", new Class<?>[]{Player.class, double.class}, new Object[]{target, amount});
+        boolean deposited = invokeEconomyBoolean("depositPlayer", new Class<?>[]{OfflinePlayer.class, double.class}, new Object[]{target, amount});
         if (!deposited) {
-            invokeEconomyBoolean("depositPlayer", new Class<?>[]{Player.class, double.class}, new Object[]{sender, amount});
+            invokeEconomyBoolean("depositPlayer", new Class<?>[]{OfflinePlayer.class, double.class}, new Object[]{sender, amount});
             sender.sendMessage(plugin.getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
             return false;
         }
@@ -763,11 +1133,12 @@ public class TradeManager {
 
     private boolean invokeEconomyBoolean(String methodName, Class<?>[] signature, Object[] args) {
         Object economy = plugin.getEconomy();
-        if (economy == null) {
+        Class<?> economyClass = plugin.getEconomyClass();
+        if (economy == null || economyClass == null) {
             return false;
         }
         try {
-            Object result = economy.getClass().getMethod(methodName, signature).invoke(economy, args);
+            Object result = economyClass.getMethod(methodName, signature).invoke(economy, args);
             if (result instanceof Boolean bool) {
                 return bool;
             }
@@ -783,10 +1154,7 @@ public class TradeManager {
     }
 
     private String formatCurrency(double amount) {
-        if (Math.rint(amount) == amount) {
-            return String.valueOf((long) amount);
-        }
-        return String.valueOf(amount);
+        return MoneyFormat.format(amount);
     }
 
     private void sendWebhook(TradeSession session) {

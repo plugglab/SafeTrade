@@ -3,10 +3,20 @@ settings:
   request-expire-seconds: 30
   trade-start-cooldown-seconds: 10
   trade-complete-delay-seconds: 5
-  safety-hold-seconds: 120
+  # Time before held trade items are released. Set to -1 to disable the safety hold
+  # entirely: trades deliver instantly with no rollback safety net. 0 still uses the
+  # normal hold/release system, just with an effectively instant release.
+  safety-hold-seconds: -1
   discord-webhook-url: ""
   enable-money-trades: true
   max-money-per-player: 0
+  # Optional per-permission money caps. Whichever matched permission grants the
+  # highest limit wins; a value of 0 or less means unlimited for that permission.
+  # Players with no matching permission fall back to max-money-per-player above.
+  # Example (uncomment and adjust):
+  # money-limits-by-permission:
+  #   "safetrade.limit.vip": 5000
+  #   "safetrade.limit.mvp": 20000
   require-same-world: true
   max-trade-distance: 10
   blocked-worlds: []
@@ -25,12 +35,28 @@ settings:
     - JIGSAW
     - DEBUG_STICK
     - LIGHT
+  # Also look inside shulker boxes and bundles, so blocked items can't be hidden in them.
+  check-container-contents: true
+  # Block items whose name or lore contains any of these words (case and colors ignored).
+  # Handy for quest items, soulbound gear or vouchers. Example:
+  # blocked-name-keywords: ["Soulbound", "Quest Item"]
+  blocked-name-keywords: []
+  blocked-lore-keywords: []
   # from 1-16
   max-offer-slots: 16
+  # Optional per-permission offer-slot caps, clamped to 16 (the physical GUI grid).
+  # Highest matched permission wins. Useful to restrict lower ranks below the default.
+  # Example (uncomment and adjust):
+  # offer-slots-by-permission:
+  #   "safetrade.limit.vip": 16
   max-history-records: 100
   rollback-max-age-hours: 0
   rollback-check-ender-chest: false
   send-webhook-on-trade: true
+  # Plays short sound cues on trade requests, accepts, completion, holds, and errors.
+  sounds-enabled: true
+  # Quick-add buttons in the money panel (up to 4 amounts).
+  money-quick-amounts: [100, 1000, 10000, 100000]
   # i dont recomend to change anything here but u can
   version-check:
     enabled: true
@@ -58,6 +84,12 @@ messages:
   trade-failed: "&cTrade failed."
   trade-complete: "&aTrade completed successfully."
   trade-safety-released: "&aThe safety hold expired and your trade items were released."
+  trade-safety-release-failed: "&cYour trade release is on hold: you do not have enough money to cover your side. It will retry automatically."
+  trade-safety-hold-started: "&eYour trade items are on a safety hold and will release in {seconds}s."
+  tradehistory-empty: "&eYou have no recorded trades yet."
+  tradehistory-header: "&aYour trade history (page {page}/{maxPage}):"
+  tradehistory-entry: "&7{id} &f- with &b{player} &7on {time}{status}"
+  tradehistory-rolled-back: " &c[Rolled back]"
   trade-completing: "&eTrade will complete in {seconds}s if nothing changes."
   trade-cancelled: "&eTrade cancelled."
   trade-abuse-cooldown: "&cOne of the players must wait before starting another trade."
@@ -95,14 +127,17 @@ messages:
   money-pay-received: "&aYou received &e{amount}&a from &b{player}&a."
   money-pay-failed: "&cMoney transfer failed."
   money-pay-self: "&cYou cannot send money to yourself."
-  # Gotówka handlowa (/tradecash) - tłumaczenie PL
-  usage-tradecash: "&eUżycie: /tradecash <kwota>"
-  tradecash-created: "&aUtworzono gotówkę handlową o wartości &e{value}&a."
-  tradecash-redeemed: "&aOdebrano &e{value}&a z gotówki handlowej."
-  inventory-full: "&cTwój ekwipunek jest pełny."
-  cash-item-name: "&eGotówka Handlowa"
-  cash-item-value-lore: "&7Wartość: &a{value}"
-  cash-item-owner-lore: "&7Właściciel: &f{owner}"
+  usage-tradecash: "&eUsage: /tradecash <amount>"
+  tradecash-created: "&aCreated a cash paper worth &e{value}&a."
+  tradecash-redeemed: "&aRedeemed &e{value}&a from a cash paper."
+  inventory-full: "&cYour inventory is full."
+  cash-item-name: "&eTrade Cash"
+  cash-item-value-lore: "&7Value: &a{value}"
+  cash-item-owner-lore: "&7Owner: &f{owner}"
+  trade-requests-off: "&eYou will no longer receive trade requests. Use /tradetoggle to turn them back on."
+  trade-requests-on: "&aYou will receive trade requests again."
+  trade-requests-off-target: "&c{player} is not accepting trade requests right now."
+  reloaded: "&aSafeTrade configuration reloaded."
 
 gui:
   title: "SafeTrade | Secure Exchange"
@@ -126,6 +161,9 @@ gui:
   status-lore: "Both players must accept the current offer."
   summary-title: "Trade Summary"
   summary-line: "{player}: {amount}/{max} stacks"
+  summary-money-line: "{player}: {amount} money"
+  money-player-title: "{player}'s money"
+  money-none: "No money offered"
   safety-hold-offer: "Held for safety"
   safety-countdown: "Releasing in {seconds}s"
   safety-shield-title: "Safe release"

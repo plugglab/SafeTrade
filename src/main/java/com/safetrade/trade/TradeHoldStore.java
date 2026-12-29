@@ -60,7 +60,11 @@ public class TradeHoldStore {
                 serializeItems(session.getOfferA()),
                 serializeItems(session.getOfferB()),
                 session.getMoneyA(),
-                session.getMoneyB()
+                session.getMoneyB(),
+                false,
+                false,
+                true,
+                false
         ));
         save();
     }
@@ -97,6 +101,21 @@ public class TradeHoldStore {
 
         holds.put(tradeId, hold.withReleased(releasedA, releasedB));
         save();
+    }
+
+    public synchronized TradeHoldRecord markRolledBack(String tradeId) {
+        TradeHoldRecord hold = holds.get(tradeId);
+        if (hold == null) {
+            return null;
+        }
+        TradeHoldRecord updated = hold.asRolledBack();
+        holds.put(tradeId, updated);
+        save();
+        return updated;
+    }
+
+    public synchronized List<TradeHoldRecord> getAllHolds() {
+        return new ArrayList<>(holds.values());
     }
 
     public synchronized TradeHoldRecord removeHold(String tradeId) {
@@ -157,7 +176,10 @@ public class TradeHoldStore {
             double moneyA,
             double moneyB,
             boolean playerAReleased,
-            boolean playerBReleased
+            boolean playerBReleased,
+            // money was taken from both players when the hold started (holds saved by 4.x have false here)
+            boolean escrowed,
+            boolean rolledBack
     ) {
         public TradeHoldRecord(
                 String tradeId,
@@ -171,11 +193,15 @@ public class TradeHoldStore {
                 double moneyA,
                 double moneyB
         ) {
-            this(tradeId, createdAt, playerAId, playerAName, playerBId, playerBName, offerA, offerB, moneyA, moneyB, false, false);
+            this(tradeId, createdAt, playerAId, playerAName, playerBId, playerBName, offerA, offerB, moneyA, moneyB, false, false, false, false);
         }
 
         public TradeHoldRecord withReleased(boolean releasedA, boolean releasedB) {
-            return new TradeHoldRecord(tradeId, createdAt, playerAId, playerAName, playerBId, playerBName, offerA, offerB, moneyA, moneyB, releasedA, releasedB);
+            return new TradeHoldRecord(tradeId, createdAt, playerAId, playerAName, playerBId, playerBName, offerA, offerB, moneyA, moneyB, releasedA, releasedB, escrowed, rolledBack);
+        }
+
+        public TradeHoldRecord asRolledBack() {
+            return new TradeHoldRecord(tradeId, createdAt, playerAId, playerAName, playerBId, playerBName, offerA, offerB, moneyA, moneyB, playerAReleased, playerBReleased, escrowed, true);
         }
     }
 }

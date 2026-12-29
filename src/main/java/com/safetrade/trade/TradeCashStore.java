@@ -48,6 +48,15 @@ public final class TradeCashStore {
         return true;
     }
 
+    /** Undoes markRedeemed when the money could not be paid out, so the paper stays usable. */
+    public synchronized void unmarkRedeemed(String id) {
+        CashRecord record = papers.get(id);
+        if (record != null && record.redeemed()) {
+            papers.put(id, new CashRecord(record.amount(), false));
+            save();
+        }
+    }
+
     private void load() {
         if (!file.exists()) {
             return;

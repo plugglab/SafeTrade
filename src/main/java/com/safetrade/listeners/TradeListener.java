@@ -24,7 +24,11 @@ import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.block.Action;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class TradeListener implements Listener {
 
@@ -78,12 +82,13 @@ public class TradeListener implements Listener {
         }
 
         event.setCancelled(true);
-        if (!manager.depositMoney(player, amount)) {
-            player.sendMessage(manager.getPlugin().getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
-            return;
-        }
         if (!TradeCashItem.markRedeemed(item)) {
             player.sendMessage(manager.getPlugin().getPrefixedText("messages.money-invalid", "&cThat cash paper was already redeemed."));
+            return;
+        }
+        if (!manager.depositMoney(player, amount)) {
+            TradeCashItem.unmarkRedeemed(item);
+            player.sendMessage(manager.getPlugin().getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
             return;
         }
 
@@ -112,12 +117,13 @@ public class TradeListener implements Listener {
             }
 
             e.setCancelled(true);
-            if (!manager.depositMoney(p, amount)) {
-                p.sendMessage(manager.getPlugin().getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
-                return;
-            }
             if (!TradeCashItem.markRedeemed(item)) {
                 p.sendMessage(manager.getPlugin().getPrefixedText("messages.money-invalid", "&cThat cash paper was already redeemed."));
+                return;
+            }
+            if (!manager.depositMoney(p, amount)) {
+                TradeCashItem.unmarkRedeemed(item);
+                p.sendMessage(manager.getPlugin().getPrefixedText("messages.money-pay-failed", "&cMoney transfer failed."));
                 return;
             }
 
@@ -167,7 +173,7 @@ public class TradeListener implements Listener {
         }
 
         if (slot == 4 && e.getClickedInventory() == e.getView().getTopInventory()) {
-            s.setSuppressNextTradeClose(true);
+            s.suppressNextTradeClose(p);
             Bukkit.getScheduler().runTask(plugin, () -> {
                 if (manager.getSession(p) == s) {
                     TradeMoneyGUI.open(p);
@@ -186,7 +192,7 @@ public class TradeListener implements Listener {
             }
 
             int requestedAmount = e.getClick() == ClickType.RIGHT ? item.getAmount() : 1;
-            int movableAmount = Math.min(requestedAmount, s.getOfferSpaceFor(p, item));
+            int movableAmount = Math.min(requestedAmount, s.getOfferSpaceFor(p, item, manager.getOfferSlotLimit(p)));
             if (movableAmount <= 0) {
                 p.sendMessage(manager.getPlugin().getPrefixedText("messages.trade-offer-full", "&cYour trade offer is full."));
                 return;
@@ -251,6 +257,23 @@ public class TradeListener implements Listener {
         }
 
         if (TradeMoneyGUI.isMoneyInventory(e.getView())) {
+            // Closing the money panel (Esc) must never leave the trade stuck without a screen:
+            // if the player ends up with no trade screen next tick, bring the trade GUI back.
+            TradeSession moneySession = manager.getSession(p);
+            if (moneySession != null && !moneySession.isSafetyActive()) {
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (!p.isOnline() || manager.getSession(p) != moneySession || moneySession.isSafetyActive()) {
+                        return;
+                    }
+                    InventoryView open = p.getOpenInventory();
+                    if (TradeGUI.isTradeInventory(open)
+                            || TradeMoneyGUI.isMoneyInventory(open)
+                            || TradeSafetyGUI.isSafetyInventory(open)) {
+                        return;
+                    }
+                    manager.reopenTradeGui(moneySession);
+                });
+            }
             return;
         }
         if (TradeSafetyGUI.isSafetyInventory(e.getView())) {
@@ -258,8 +281,7 @@ public class TradeListener implements Listener {
         }
 
         TradeSession s = manager.getSession(p);
-        if (s != null && s.isSuppressNextTradeClose()) {
-            s.setSuppressNextTradeClose(false);
+        if (s != null && s.consumeSuppressNextTradeClose(p)) {
             return;
         }
         if (s != null && !s.isSafetyActive()) {
@@ -297,84 +319,29 @@ public class TradeListener implements Listener {
 
     @EventHandler
     public void onDeath(PlayerDeathEvent event) {
-        manager.cancelSession(event.getEntity());
+        Player dead = event.getEntity();
+        TradeSession session = manager.getSession(dead);
+        if (session != null && !event.getKeepInventory()) {
+            // The inventory is wiped after this event, so returning the offer there would delete it.
+            // Drop it with the rest of the player's items instead.
+            List<ItemStack> offer = dead.equals(session.getA()) ? session.getOfferA() : session.getOfferB();
+            for (ItemStack item : offer) {
+                if (item != null && !item.getType().isAir()) {
+                    event.getDrops().add(item.clone());
+                }
+            }
+            session.setOffer(dead, new ArrayList<>());
+        }
+        manager.cancelSession(dead);
     }
 
     private void handleMoneyGuiClick(Player player, InventoryClickEvent e) {
-        TradeSession session = manager.getSession(player);
-        if (session == null) {
+        if (manager.getSession(player) == null) {
             return;
         }
-
-        int slot = e.getRawSlot();
-        String input = session.getMoneyInput(player);
-        if (slot >= 10 && slot <= 12) {
-            appendMoneyDigit(player, session, String.valueOf(slot - 9));
+        if (e.getClickedInventory() != e.getView().getTopInventory()) {
             return;
         }
-        if (slot >= 19 && slot <= 21) {
-            appendMoneyDigit(player, session, String.valueOf(slot - 18));
-            return;
-        }
-        if (slot >= 28 && slot <= 30) {
-            appendMoneyDigit(player, session, String.valueOf(slot - 27));
-            return;
-        }
-        if (slot == 37) {
-            appendMoneyDigit(player, session, ".");
-            return;
-        }
-        if (slot == 38) {
-            appendMoneyDigit(player, session, "0");
-            return;
-        }
-        if (slot == 15) {
-            if (input != null && !input.isBlank()) {
-                TradeMoneyGUI.applyInput(player, input.substring(0, input.length() - 1));
-            }
-            return;
-        }
-        if (slot == 24) {
-            TradeMoneyGUI.clearInput(player);
-            return;
-        }
-        if (slot == 39) {
-            applyMoneyInput(player, session);
-            return;
-        }
-        if (slot == 42) {
-            TradeGUI.open(session);
-        }
-    }
-
-    private void appendMoneyDigit(Player player, TradeSession session, String digit) {
-        String input = session.getMoneyInput(player);
-        String next = input == null ? "" : input;
-        if (".".equals(digit)) {
-            if (next.contains(".")) {
-                return;
-            }
-            if (next.isBlank()) {
-                next = "0";
-            }
-        }
-        next = next + digit;
-        TradeMoneyGUI.applyInput(player, next);
-    }
-
-    private void applyMoneyInput(Player player, TradeSession session) {
-        String input = session.getMoneyInput(player);
-        if (input == null || input.isBlank() || ".".equals(input)) {
-            player.sendMessage(manager.getPlugin().getPrefixedText("messages.money-invalid", "&cEnter a valid amount."));
-            return;
-        }
-        try {
-            double amount = Double.parseDouble(input);
-            if (manager.setMoney(player, amount)) {
-                TradeGUI.open(session);
-            }
-        } catch (NumberFormatException ex) {
-            player.sendMessage(manager.getPlugin().getPrefixedText("messages.money-invalid", "&cEnter a valid amount."));
-        }
+        TradeMoneyGUI.handleClick(player, e.getRawSlot());
     }
 }

@@ -66,7 +66,10 @@ public class TradeHistoryStore {
     }
 
     public synchronized TradeRecord addRecord(TradeSession session) {
-        String id = UUID.randomUUID().toString().substring(0, 8);
+        String id;
+        do {
+            id = UUID.randomUUID().toString().substring(0, 8);
+        } while (records.containsKey(id));
         TradeRecord record = new TradeRecord(
                 id,
                 System.currentTimeMillis(),
@@ -108,6 +111,28 @@ public class TradeHistoryStore {
     public synchronized int getPageCount(int pageSize) {
         int size = records.size();
         return Math.max(1, (int) Math.ceil(size / (double) pageSize));
+    }
+
+    public synchronized List<TradeRecord> getRecordsForPlayer(UUID playerId, int page, int pageSize) {
+        List<TradeRecord> filtered = records.values().stream()
+                .filter(r -> r.playerAId().equals(playerId) || r.playerBId().equals(playerId))
+                .sorted(Comparator.comparingLong(TradeRecord::createdAt).reversed())
+                .toList();
+
+        int start = Math.max(0, page * pageSize);
+        if (start >= filtered.size()) {
+            return List.of();
+        }
+
+        int end = Math.min(filtered.size(), start + pageSize);
+        return new ArrayList<>(filtered.subList(start, end));
+    }
+
+    public synchronized int getPageCountForPlayer(UUID playerId, int pageSize) {
+        long count = records.values().stream()
+                .filter(r -> r.playerAId().equals(playerId) || r.playerBId().equals(playerId))
+                .count();
+        return Math.max(1, (int) Math.ceil(count / (double) pageSize));
     }
 
     public synchronized void markRolledBack(String id) {

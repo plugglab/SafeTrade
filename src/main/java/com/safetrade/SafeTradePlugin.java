@@ -9,6 +9,7 @@ import com.safetrade.trade.TradeCashStore;
 import com.safetrade.trade.TradeGUI;
 import com.safetrade.trade.TradeManager;
 import com.safetrade.trade.TradeMoneyGUI;
+import com.safetrade.trade.TradeRecord;
 import com.safetrade.trade.TradeSafetyGUI;
 import com.safetrade.trade.TradeSession;
 import com.safetrade.update.VersionChecker;
@@ -20,17 +21,23 @@ import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.Sound;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
 
 public final class SafeTradePlugin extends JavaPlugin {
 
     private TradeManager tradeManager;
     private VersionChecker versionChecker;
     private Object economy;
+    private Class<?> economyClass;
 
     @Override
     public void onEnable() {
@@ -48,6 +55,8 @@ public final class SafeTradePlugin extends JavaPlugin {
         Bukkit.getPluginManager().registerEvents(new AdminTradeListener(), this);
         Bukkit.getPluginManager().registerEvents(new SystemListener(this), this);
         versionChecker.checkForUpdates();
+        // releases holds that are due (after restarts, deaths or failed payouts) without needing a relog
+        Bukkit.getScheduler().runTaskTimer(this, () -> tradeManager.processDueHolds(), 400L, 400L);
 
         getCommand("trade").setExecutor((sender, cmd, label, args) -> {
             if (!(sender instanceof Player p)) {
@@ -137,6 +146,46 @@ public final class SafeTradePlugin extends JavaPlugin {
             return true;
         });
 
+        getCommand("tradetoggle").setExecutor((sender, cmd, label, args) -> {
+            if (!(sender instanceof Player player)) {
+                return true;
+            }
+            if (!player.hasPermission("safetrade.use")) {
+                player.sendMessage(prefixedComponent("messages.no-permission", "&cYou do not have permission to use this command."));
+                return true;
+            }
+
+            boolean accepting = tradeManager.getToggleStore().toggle(player.getUniqueId());
+            if (accepting) {
+                player.sendMessage(prefixedComponent("messages.trade-requests-on", "&aYou will receive trade requests again."));
+            } else {
+                player.sendMessage(prefixedComponent("messages.trade-requests-off", "&eYou will no longer receive trade requests. Use /tradetoggle to turn them back on."));
+            }
+            return true;
+        });
+
+        getCommand("safetrade").setExecutor((sender, cmd, label, args) -> {
+            if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+                if (!sender.hasPermission("safetrade.admin")) {
+                    sender.sendMessage(prefixedComponent("messages.no-permission", "&cYou do not have permission to use this command."));
+                    return true;
+                }
+                reloadConfig();
+                refreshEconomy();
+                sender.sendMessage(prefixedComponent("messages.reloaded", "&aSafeTrade configuration reloaded."));
+                return true;
+            }
+
+            sender.sendMessage(prefixedComponentRaw("&bSafeTrade &f" + getPluginMeta().getVersion() + " &7by PluggLAB"));
+            if (sender.hasPermission("safetrade.admin")) {
+                sender.sendMessage(component("&7/safetrade reload &8- &freload config.yml"));
+            }
+            return true;
+        });
+        getCommand("safetrade").setTabCompleter((sender, cmd, label, args) ->
+                args.length == 1 && sender.hasPermission("safetrade.admin") && "reload".startsWith(args[0].toLowerCase())
+                        ? List.of("reload") : List.of());
+
         getCommand("tradehold").setExecutor((sender, cmd, label, args) -> {
             if (!(sender instanceof Player player)) {
                 return true;
@@ -190,7 +239,7 @@ public final class SafeTradePlugin extends JavaPlugin {
                 return true;
             }
 
-            double max = Math.max(0D, getConfig().getDouble("settings.max-money-per-player", 0D));
+            double max = tradeManager.getMoneyLimit(player);
             if (max > 0D && amount > max) {
                 player.sendMessage(formatValuePrefixed("messages.money-too-high", "&cThat amount exceeds the limit: {value}", String.valueOf(max)));
                 return true;
@@ -215,6 +264,65 @@ public final class SafeTradePlugin extends JavaPlugin {
             }
 
             player.sendMessage(formatValuePrefixed("messages.tradecash-created", "&aCreated cash paper worth &e{value}&a.", String.valueOf(amount)));
+            return true;
+        });
+
+        getCommand("tradepay").setExecutor((sender, cmd, label, args) -> {
+            if (!(sender instanceof Player player)) {
+                return true;
+            }
+            if (args.length != 2) {
+                player.sendMessage(prefixedComponent("messages.usage-trade-pay", "&eUsage: /tradepay <player> <amount>"));
+                return true;
+            }
+
+            Player target = Bukkit.getPlayerExact(args[0]);
+            if (target == null) {
+                player.sendMessage(prefixedComponent("messages.player-offline", "&cThat player is offline."));
+                return true;
+            }
+
+            double amount;
+            try {
+                amount = Double.parseDouble(args[1]);
+            } catch (NumberFormatException ex) {
+                player.sendMessage(prefixedComponent("messages.money-invalid", "&cEnter a valid amount."));
+                return true;
+            }
+
+            tradeManager.payMoney(player, target, amount);
+            return true;
+        });
+
+        getCommand("tradehistory").setExecutor((sender, cmd, label, args) -> {
+            if (!(sender instanceof Player player)) {
+                return true;
+            }
+
+            int pageSize = 8;
+            int page = 0;
+            if (args.length >= 1) {
+                try {
+                    page = Math.max(0, Integer.parseInt(args[0]) - 1);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+
+            int maxPage = tradeManager.getHistoryStore().getPageCountForPlayer(player.getUniqueId(), pageSize);
+            page = Math.min(page, maxPage - 1);
+            List<TradeRecord> records = tradeManager.getHistoryStore().getRecordsForPlayer(player.getUniqueId(), page, pageSize);
+
+            if (records.isEmpty()) {
+                player.sendMessage(prefixedComponent("messages.tradehistory-empty", "&eYou have no recorded trades yet."));
+                return true;
+            }
+
+            player.sendMessage(component(formatHistoryHeader(page + 1, maxPage)));
+            for (TradeRecord record : records) {
+                boolean isPlayerA = record.playerAId().equals(player.getUniqueId());
+                String otherName = isPlayerA ? record.playerBName() : record.playerAName();
+                player.sendMessage(component(formatHistoryEntry(record, otherName)));
+            }
             return true;
         });
     }
@@ -267,6 +375,7 @@ public final class SafeTradePlugin extends JavaPlugin {
                                         .hoverEvent(HoverEvent.showText(component(denyHover)))
                         )
         );
+        playSound(target, Sound.BLOCK_NOTE_BLOCK_PLING);
     }
 
     public String getPrefix() {
@@ -309,6 +418,23 @@ public final class SafeTradePlugin extends JavaPlugin {
                 .replace("{seconds}", String.valueOf(seconds));
     }
 
+    private String formatHistoryHeader(int page, int maxPage) {
+        return getPrefix() + getText("messages.tradehistory-header", "&aYour trade history (page {page}/{maxPage}):")
+                .replace("{page}", String.valueOf(page))
+                .replace("{maxPage}", String.valueOf(maxPage));
+    }
+
+    private String formatHistoryEntry(TradeRecord record, String otherName) {
+        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        format.setTimeZone(TimeZone.getDefault());
+        String status = record.rolledBack() ? getText("messages.tradehistory-rolled-back", " &c[Rolled back]") : "";
+        return getPrefix() + getText("messages.tradehistory-entry", "&7{id} &f- with &b{player} &7on {time}{status}")
+                .replace("{id}", record.id())
+                .replace("{player}", otherName)
+                .replace("{time}", format.format(new Date(record.createdAt())))
+                .replace("{status}", status);
+    }
+
     private void sendHoldItems(Player player, String owner, List<ItemStack> items) {
         if (items == null || items.isEmpty()) {
             player.sendMessage(colorize("&7- " + owner + ": none"));
@@ -347,25 +473,55 @@ public final class SafeTradePlugin extends JavaPlugin {
     }
 
     public boolean isVaultEnabled() {
-        return economy != null;
+        return getEconomy() != null;
     }
 
-    public boolean isSelfTestUser(Player player) {
-        return player != null && "Wilczek015".equalsIgnoreCase(player.getName());
+    /**
+     * Plays a short feedback sound for a trade event, guarded by "settings.sounds-enabled"
+     * (default true) so server owners can turn all trade sounds off.
+     */
+    public void playSound(Player player, Sound sound) {
+        if (player == null || !player.isOnline()) {
+            return;
+        }
+        if (!getConfig().getBoolean("settings.sounds-enabled", true)) {
+            return;
+        }
+        player.playSound(player.getLocation(), sound, 1.0f, 1.0f);
     }
 
     public Object getEconomy() {
+        if (economy == null) {
+            hookEconomy();
+        }
         return economy;
+    }
+
+    /** The Vault Economy interface; calls must be resolved on it, not on the provider's own class. */
+    public Class<?> getEconomyClass() {
+        if (economyClass == null) {
+            hookEconomy();
+        }
+        return economyClass;
+    }
+
+    /** Drops the cached provider so the next call looks it up again (economy plugin loaded/unloaded). */
+    public void refreshEconomy() {
+        economy = null;
+        hookEconomy();
     }
 
     private void hookEconomy() {
         try {
-            Class<?> economyClass = Class.forName("net.milkbowl.vault.economy.Economy");
-            Object provider = getServer().getServicesManager().getRegistration(economyClass);
+            if (economyClass == null) {
+                economyClass = Class.forName("net.milkbowl.vault.economy.Economy");
+            }
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object provider = getServer().getServicesManager().getRegistration((Class) economyClass);
             if (provider != null) {
                 economy = provider.getClass().getMethod("getProvider").invoke(provider);
             }
-        } catch (ReflectiveOperationException ignored) {
+        } catch (ReflectiveOperationException | LinkageError ignored) {
         }
     }
 

@@ -4,8 +4,10 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 public class TradeSession {
 
@@ -26,7 +28,7 @@ public class TradeSession {
     private double moneyB = 0D;
     private String moneyInputA = "";
     private String moneyInputB = "";
-    private boolean suppressNextTradeClose = false;
+    private final Set<java.util.UUID> suppressNextTradeClose = new HashSet<>();
     private String historyId = "";
 
     public TradeSession(Player a, Player b) {
@@ -126,13 +128,13 @@ public class TradeSession {
         return getOffer(p).size();
     }
 
-    public int getOfferSpaceFor(Player p, ItemStack item) {
+    public int getOfferSpaceFor(Player p, ItemStack item, int slotLimit) {
         if (item == null || item.getAmount() <= 0) {
             return 0;
         }
 
         List<ItemStack> offer = getOffer(p);
-        int freeSlots = Math.max(0, TradeGUI.getOfferSlotLimit() - offer.size());
+        int freeSlots = Math.max(0, slotLimit - offer.size());
         int space = freeSlots * item.getMaxStackSize();
 
         for (ItemStack existing : offer) {
@@ -256,12 +258,25 @@ public class TradeSession {
         setMoneyInput(p, "");
     }
 
-    public boolean isSuppressNextTradeClose() {
-        return suppressNextTradeClose;
+    /**
+     * Arms suppression for one player's next InventoryClose event on the trade GUI.
+     * Needed because the trade GUI is a single shared Inventory object opened for
+     * both players - replacing it (e.g. returning from the money GUI) forces a
+     * close+reopen for whichever player(s) were actually viewing the old object,
+     * and that forced close must not be mistaken for the player quitting the trade.
+     */
+    public void suppressNextTradeClose(Player p) {
+        suppressNextTradeClose.add(p.getUniqueId());
     }
 
-    public void setSuppressNextTradeClose(boolean suppressNextTradeClose) {
-        this.suppressNextTradeClose = suppressNextTradeClose;
+    /**
+     * Consumes this player's suppression flag if armed, returning whether it was
+     * armed. Each player is tracked independently so arming it for one player
+     * (e.g. because their view is being replaced) can never swallow a genuine
+     * close/cancel from the other player.
+     */
+    public boolean consumeSuppressNextTradeClose(Player p) {
+        return suppressNextTradeClose.remove(p.getUniqueId());
     }
 
     public String getHistoryId() {
